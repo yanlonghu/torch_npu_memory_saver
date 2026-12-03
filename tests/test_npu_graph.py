@@ -29,6 +29,52 @@ import pytest
 
 @pytest.mark.skipif(
     os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
+    reason="requires a fresh worker and an exclusively assigned NPU",
+)
+def test_expandable_segments_outside_managed_pool():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    from torch_npu_memory_saver import NpuMemorySaver
+    from torch_npu_memory_saver.saver import _allocator_mode_setter
+
+    if _allocator_mode_setter(torch.npu.memory) is None:
+        pytest.skip("requires expandable_segments:True")
+    torch.npu.set_device(0)
+    saver = NpuMemorySaver()
+
+    def is_expandable(tensor):
+        ptr = tensor.data_ptr()
+        (segment,) = (
+            s for s in torch.npu.memory_snapshot()
+            if s["address"] <= ptr < s["address"] + s["total_size"]
+        )
+        return segment["is_expandable"]
+
+    def allocate_on_new_stream():
+        # A new stream forces the allocator to choose a segment in the current mode.
+        with torch.npu.stream(torch.npu.Stream()):
+            return torch.empty(1024 * 1024, device="npu")
+
+    assert is_expandable(allocate_on_new_stream())
+    with pytest.raises(ValueError, match="injected"):
+        with saver.region("weights", enable_cpu_backup=True):
+            weights = torch.ones(1024 * 1024, device="npu")
+            assert not is_expandable(weights)
+            saver.validate_allocations(
+                [("weights", "probe", weights.data_ptr(), weights.nbytes)], graphs=[]
+            )
+            raise ValueError("injected")
+    assert is_expandable(allocate_on_new_stream())
+    saver.pause("weights")
+    assert saver.stats()["physical_bytes"] == 0
+    saver.resume("weights")
+    assert weights.cpu().eq(1).all().item()
+    assert is_expandable(allocate_on_new_stream())
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
     reason="requires RUN_NPU_MEMORY_SAVER_TESTS=1 and an exclusively assigned NPU",
 )
 def test_graph_discard_preserves_persistent_buffers(monkeypatch):

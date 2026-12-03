@@ -42,15 +42,16 @@ TokenSpeed, Triton or CUDA's `torch_memory_saver`.
 
 ## Install with pip
 
-Version 0.1.6 adds real `kv_cache` CPU backup and requires native ABI 5.
-It retains the fail-closed Atlas A3 HCCL registration handling from 0.1.5.
+Version 0.1.7 supports scoped expandable segments and pageable host backup
+when pinned allocation fails with ACL error 207001. It retains allocator ABI 5
+and CPU-backed KV support.
 Older libraries, including ABI 4 builds with the same filename, are rejected
 before allocator callbacks or HCCL operations can run. With the matching
 Torch/PTA stack installed and CANN loaded, install the release from PyPI.
 
 ```bash
-python -m pip install --no-deps torch-npu-memory-saver==0.1.6
-python -c 'from importlib.metadata import version; assert version("torch-npu-memory-saver") == "0.1.6"'
+python -m pip install --no-deps torch-npu-memory-saver==0.1.7
+python -c 'from importlib.metadata import version; assert version("torch-npu-memory-saver") == "0.1.7"'
 ```
 
 Pip builds the native library locally against the configured CANN toolkit.
@@ -69,7 +70,7 @@ In an environment with the matching Torch/PTA installation:
 ```bash
 git clone https://github.com/yanlonghu/torch_npu_memory_saver.git
 cd torch_npu_memory_saver
-git checkout --detach v0.1.6
+git checkout --detach v0.1.7
 
 # Replace this with your deployment's CANN toolkit directory.
 export ASCEND_HOME_PATH=/path/to/cann
@@ -78,12 +79,23 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
 unset PYTORCH_NO_NPU_MEMORY_CACHING
 
 python -m pip wheel --no-deps . --wheel-dir dist
-python -m pip install --no-deps dist/torch_npu_memory_saver-0.1.6-*.whl
+python -m pip install --no-deps dist/torch_npu_memory_saver-0.1.7-*.whl
 python -c 'from importlib.metadata import version; print(version("torch-npu-memory-saver"))'
 ```
 
-If your allocation configuration has other options, preserve them while setting
-`expandable_segments:False`. Set the environment before starting the worker.
+Set `PYTORCH_NPU_ALLOC_CONF` before starting the worker. With
+`expandable_segments:False`, the saver leaves allocator configuration alone.
+With `expandable_segments:True`, ordinary prefill allocations can use expandable
+segments. The saver disables expansion only while allocating in a managed pool
+or capturing its graph, then restores the startup setting. Suspend and resume
+map or unmap physical pages through ACL.
+
+PTA switches this setting process-wide. Keep other allocation threads idle
+during managed allocation or capture and leave the setting under the worker's
+control. Existing options such as `base_addr_aligned_kb` can be combined with
+expansion. PTA's NPU runtime setter clears `roundup_power2_divisions` and cannot
+restore a custom table. For custom rounding, use `expandable_segments:False`.
+
 Build on the target platform against its CANN installation. The wheel contains
 the Saver `.so`, not CANN or system libraries; those must remain available at
 runtime. Do not use editable installation as a substitute for the wheel build.

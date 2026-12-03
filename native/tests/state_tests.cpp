@@ -283,6 +283,92 @@ void abort_failed_pause_and_repause_failed_resume() {
   ok(saver_release(p));
 }
 
+void pageable_backup_retries_failed_copies() {
+  reset();
+  constexpr size_t size = 7000;
+  void *pageable = weights_backup_malloc(size, 0, nullptr);
+  void *pinned = weights_backup_malloc(size, 0, nullptr);
+  REQUIRE(pageable && pinned);
+  pattern(pageable, size, 0x3c);
+  pattern(pinned, size, 0xa5);
+
+  fake_acl::exhaust_next_pinned_allocation();
+  fake_acl::fail_next("aclrtMemcpy");
+  REQUIRE(saver_pause("weights") != 0);
+  REQUIRE(std::string(saver_last_error()).find("aclrtMemcpy") != std::string::npos);
+  REQUIRE(fake_acl::calls("aclrtUnmapMem") == 0);
+  REQUIRE(fake_acl::live_physical() == 2);
+  REQUIRE(stat_has("\"valid_backup_bytes\":0"));
+  expect_pattern(pageable, size, 0x3c);
+  expect_pattern(pinned, size, 0xa5);
+
+  ok(saver_pause("weights"));
+  REQUIRE(fake_acl::calls("pageable D2H") == 1);
+  REQUIRE(fake_acl::live_host() == 1);
+  REQUIRE(fake_acl::live_physical() == 0);
+  REQUIRE(stat_has("\"host_bytes\":16384"));
+  REQUIRE(stat_has("\"pageable_host_bytes\":8192"));
+  REQUIRE(stat_has("\"valid_backup_bytes\":16384"));
+
+  fake_acl::fail_next("aclrtMemcpy");
+  REQUIRE(saver_resume("weights") != 0);
+  REQUIRE(fake_acl::calls("pageable H2D") == 0);
+  REQUIRE(fake_acl::calls("aclrtFreeHost") == 0);
+  REQUIRE(stat_has("\"valid_backup_bytes\":16384"));
+  REQUIRE(stat_has("\"active_segments\":0"));
+  ok(saver_pause("weights")); // Do not overwrite a good shadow after failed H2D.
+  REQUIRE(fake_acl::calls("pageable D2H") == 1);
+  REQUIRE(fake_acl::live_physical() == 0);
+
+  ok(saver_resume("weights"));
+  expect_pattern(pageable, size, 0x3c);
+  expect_pattern(pinned, size, 0xa5);
+  REQUIRE(fake_acl::calls("pageable H2D") == 1);
+  REQUIRE(fake_acl::calls("aclrtFreeHost") == 1);
+  REQUIRE(fake_acl::live_host() == 0);
+  REQUIRE(stat_has("\"host_bytes\":0"));
+  REQUIRE(stat_has("\"pageable_host_bytes\":0"));
+  ok(saver_release(pageable));
+  ok(saver_release(pinned));
+}
+
+void release_pageable_backup_while_paused() {
+  reset();
+  void *ptr = graph_backup_malloc(32, 0, nullptr);
+  REQUIRE(ptr);
+  fake_acl::exhaust_next_pinned_allocation();
+  ok(saver_pause("acl_graph"));
+  REQUIRE(fake_acl::calls("pageable D2H") == 1);
+  REQUIRE(stat_has("\"host_bytes\":4096"));
+  REQUIRE(stat_has("\"pageable_host_bytes\":4096"));
+  saver_free(ptr, 32, 0, nullptr);
+  REQUIRE(saver_has_callback_fault() == 0);
+  REQUIRE(fake_acl::calls("aclrtFreeHost") == 0);
+  REQUIRE(fake_acl::calls("pageable H2D") == 0);
+  REQUIRE(fake_acl::live_reservations() == 0);
+  REQUIRE(stat_has("\"host_bytes\":0"));
+  REQUIRE(stat_has("\"pageable_host_bytes\":0"));
+}
+
+void unrelated_pinned_allocation_error_leaves_device_contents() {
+  reset();
+  void *ptr = kv_backup_malloc(32, 0, nullptr);
+  REQUIRE(ptr);
+  pattern(ptr, 32, 0x25);
+  fake_acl::fail_next("aclrtMallocHost");
+  REQUIRE(saver_pause("kv_cache") != 0);
+  const std::string error = saver_last_error();
+  REQUIRE(error.find("aclrtMallocHost") != std::string::npos);
+  REQUIRE(error.find("700001") != std::string::npos);
+  REQUIRE(fake_acl::calls("aclrtMemcpy") == 0);
+  REQUIRE(fake_acl::calls("aclrtUnmapMem") == 0);
+  REQUIRE(fake_acl::live_physical() == 1);
+  REQUIRE(stat_has("\"host_bytes\":0"));
+  ok(saver_resume("kv_cache"));
+  expect_pattern(ptr, 32, 0x25);
+  ok(saver_release(ptr));
+}
+
 void allocation_failure_cleanup() {
   for (const char *api : {"aclrtGetDevice", "aclrtGetCurrentContext", "aclrtMemGetAllocationGranularity", "aclrtReserveMemAddress",
                           "aclrtMallocPhysical", "aclrtMapMem"}) {
@@ -465,6 +551,9 @@ int main(int argc, char **argv) {
     pause_failure_matrix();
     resume_failure_matrix();
     abort_failed_pause_and_repause_failed_resume();
+    pageable_backup_retries_failed_copies();
+    release_pageable_backup_while_paused();
+    unrelated_pinned_allocation_error_leaves_device_contents();
     allocation_failure_cleanup();
     free_failure_matrix();
     guards_and_partial_batch();

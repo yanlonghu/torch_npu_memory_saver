@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 typedef int32_t aclError;
+enum { ACL_ERROR_RT_MEMORY_ALLOCATION = 207001 };
 typedef void *aclrtStream;
 typedef void *aclrtContext;
 typedef void *aclrtDrvMemHandle;
@@ -58,6 +59,7 @@ aclError aclrtSynchronizeDevice(void);
 namespace fake_acl {
 void reset(); // Requires all fake allocations already freed.
 void fail_next(const std::string &api);
+void exhaust_next_pinned_allocation();
 void set_device(int device);
 void set_context(aclrtContext context);
 size_t live_reservations();

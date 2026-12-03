@@ -78,8 +78,13 @@ class PoolState:
         self.pools: dict[PoolKey, OwnedPool] = {}
         self.paused: set[str] = set()
         self.failed: set[str] = set()
+        self.allocator_fault = False
         self.active_key: PoolKey | None = None
         self.lock = RLock()
+
+    def check_allocator_health(self) -> None:
+        if self.allocator_fault:
+            raise RuntimeError("Failed to restore the PTA allocator; restart this worker")
 
     def _pool(self, key: PoolKey) -> OwnedPool | None:
         if key.tag not in MEMORY_TAGS:
@@ -96,6 +101,7 @@ class PoolState:
     def region(self, key: PoolKey) -> Iterator[OwnedPool | None]:
         # Hold the gate for the entire capture/allocation scope.
         with self.lock:
+            self.check_allocator_health()
             if self.active_key is not None:
                 raise RuntimeError("Cannot nest Ascend memory allocation scopes")
             owned = self._pool(key)
@@ -123,6 +129,7 @@ class PoolState:
 
     def assert_active(self) -> None:
         with self.lock:
+            self.check_allocator_health()
             unavailable = self.paused | self.failed
             if unavailable:
                 raise RuntimeError(f"Memory is unavailable: {sorted(unavailable)}")
@@ -136,6 +143,7 @@ class PoolState:
 
     def pause(self, tag: str | None) -> None:
         with self.lock:
+            self.check_allocator_health()
             if self.active_key is not None:
                 raise RuntimeError("Cannot pause an active allocation/capture scope")
             targets = self._targets(tag)
@@ -148,6 +156,7 @@ class PoolState:
 
     def resume(self, tag: str | None) -> None:
         with self.lock:
+            self.check_allocator_health()
             if self.active_key is not None:
                 raise RuntimeError("Cannot resume an active allocation/capture scope")
             targets = self._targets(tag)
