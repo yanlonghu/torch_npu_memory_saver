@@ -5,6 +5,7 @@
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -17,6 +18,8 @@ std::map<void *, Physical *> physicals;
 std::map<void *, size_t> hosts;
 std::map<std::string, size_t> counts;
 std::map<std::string, unsigned> failures;
+bool exhaust_pinned = false;
+bool allow_pageable = false;
 int current_device = 0;
 aclrtContext current_context = nullptr;
 bool enter(const char *name) {
@@ -38,7 +41,9 @@ bool device_range(const void *ptr, size_t count) {
 }
 bool host_range(const void *ptr, size_t count) {
   auto it = hosts.find(const_cast<void *>(ptr));
-  return it != hosts.end() && count <= it->second;
+  if (it != hosts.end()) return count <= it->second;
+  // In the fallback tests, a normal Host pointer is outside ACL's allocations.
+  return allow_pageable && ptr && !reservations.count(const_cast<void *>(ptr));
 }
 } // namespace
 
@@ -47,8 +52,11 @@ void reset() {
   if (!reservations.empty() || !physicals.empty() || !hosts.empty())
     throw std::runtime_error("fake reset attempted with live resources");
   counts.clear(); failures.clear(); current_device = 0; current_context = nullptr;
+  exhaust_pinned = false;
+  allow_pageable = false;
 }
 void fail_next(const std::string &api) { ++failures[api]; }
+void exhaust_next_pinned_allocation() { exhaust_pinned = true; }
 void set_device(int device) { current_device = device; }
 void set_context(aclrtContext context) { current_context = context; }
 size_t live_reservations() { return reservations.size(); }
@@ -114,6 +122,10 @@ aclError aclrtReleaseMemAddress(void *ptr) {
 }
 aclError aclrtMallocHost(void **ptr, size_t size) {
   if (!enter("aclrtMallocHost") || !ptr || !size) return failure;
+  if (std::exchange(exhaust_pinned, false)) {
+    allow_pageable = true;
+    return ACL_ERROR_RT_MEMORY_ALLOCATION;
+  }
   void *p = std::malloc(size); if (!p) return failure;
   hosts.emplace(p, size); *ptr = p; return 0;
 }
@@ -124,10 +136,14 @@ aclError aclrtFreeHost(void *ptr) {
 }
 aclError aclrtMemcpy(void *dst, size_t destMax, const void *src, size_t count, aclrtMemcpyKind kind) {
   if (!enter("aclrtMemcpy") || destMax < count) return failure;
-  const bool valid = kind == ACL_MEMCPY_DEVICE_TO_HOST
+  const bool to_host = kind == ACL_MEMCPY_DEVICE_TO_HOST;
+  const bool valid = to_host
       ? host_range(dst, destMax) && device_range(src, count)
       : kind == ACL_MEMCPY_HOST_TO_DEVICE && device_range(dst, destMax) && host_range(src, count);
   if (!valid) return failure;
+  if (!hosts.count(to_host ? dst : const_cast<void *>(src))) {
+    ++counts[to_host ? "pageable D2H" : "pageable H2D"];
+  }
   std::memcpy(dst, src, count); return 0;
 }
 aclError aclrtSynchronizeDevice(void) { return enter("aclrtSynchronizeDevice") ? 0 : failure; }

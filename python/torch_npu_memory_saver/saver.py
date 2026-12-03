@@ -23,6 +23,7 @@
 import ctypes
 import json
 import os
+import re
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import RLock
@@ -43,6 +44,48 @@ def _check_caching_allocator() -> None:
             "Ascend memory saver requires PYTORCH_NO_NPU_MEMORY_CACHING=0 "
             "or unset so managed MemPools receive allocations"
         )
+
+
+def _allocator_mode_setter(memory):
+    """Resolve the startup mode and preserve settings changed by PTA's setter."""
+    config = os.environ.get("PYTORCH_NPU_ALLOC_CONF", "").replace(" ", "")
+    # Top-level options have named keys. Commas inside rounding tables are
+    # followed by numeric boundaries or `>` and belong to the same value.
+    options = [field.partition(":") for field in re.split(r",(?=[a-zA-Z_])", config)]
+    mode = next(
+        (value for key, _, value in reversed(options) if key == "expandable_segments"),
+        None,
+    )
+    if mode == "False":
+        return None
+    if mode != "True":
+        raise RuntimeError(
+            "Set PYTORCH_NPU_ALLOC_CONF with expandable_segments:True or "
+            "expandable_segments:False before startup"
+        )
+    setter = getattr(memory, "_set_allocator_settings", None)
+    if not callable(setter):
+        raise RuntimeError("This PTA build cannot switch expandable segments")
+
+    extra = ""
+    for key, _, value in options:
+        if key == "roundup_power2_divisions":
+            # Both supported PTA parsers reset the table on every switch and
+            # their runtime setters cannot restore it. An all-zero table is safe.
+            counts = (
+                re.findall(r":([0-9]+)", value) if value.startswith("[") else [value]
+            )
+            if any(int(count) != 0 for count in counts):
+                raise RuntimeError(
+                    "PTA cannot preserve custom roundup_power2_divisions when "
+                    "switching expandable_segments; use expandable_segments:False "
+                    "to keep custom rounding"
+                )
+        elif key == "max_non_split_rounding_mb":
+            # PTA builds accepting this option reset it to the large segment
+            # size on each switch unless it is included in that same call.
+            extra = f",{key}:{value}"
+    return lambda setting: setter(setting + extra)
 
 
 def _library_path() -> str:
@@ -166,17 +209,7 @@ class DeviceState:
                 "Ascend memory saver requires the PTA pluggable allocator and "
                 "MemPool APIs documented in torch_npu_memory_saver/README.md"
             ) from exc
-        expandable_segments = []
-        for item in os.environ.get("PYTORCH_NPU_ALLOC_CONF", "").split(","):
-            key, _, value = item.partition(":")
-            if key.strip() == "expandable_segments":
-                expandable_segments.append(value.strip())
-        if not expandable_segments or any(
-            value != "False" for value in expandable_segments
-        ):
-            raise RuntimeError(
-                "Set PYTORCH_NPU_ALLOC_CONF=expandable_segments:False before startup"
-            )
+        self.set_allocator_mode = _allocator_mode_setter(memory)
         self.device = device
         self.library_path = _library_path()
         self.native = NativeBackend(self.library_path)
@@ -189,6 +222,24 @@ class DeviceState:
         if torch.npu.current_device() != self.device:
             raise RuntimeError("Ascend memory saver cannot switch devices")
         torch.npu.synchronize()
+
+    @contextmanager
+    def managed_pool_mode(self, owned: OwnedPool | None):
+        # PoolState.region holds the worker's gate through route/capture teardown.
+        # Resident allocations and ordinary inference retain the caller's mode.
+        if owned is None or self.set_allocator_mode is None:
+            yield
+            return
+        try:
+            self.set_allocator_mode("expandable_segments:False")
+            yield
+        finally:
+            try:
+                self.set_allocator_mode("expandable_segments:True")
+            except BaseException:
+                # PoolState.region still holds the lock that queued callers must acquire.
+                self.state.allocator_fault = True
+                raise
 
     def make_pool(self, key: PoolKey) -> OwnedPool:
         names = {
@@ -228,6 +279,7 @@ class NpuMemorySaver:
             raise RuntimeError(
                 "Ascend memory saver supports one NPU device per process"
             )
+        state.state.check_allocator_health()
         state.native.check_health()
         return state
 
@@ -279,7 +331,7 @@ class NpuMemorySaver:
         state = self._state()
         with state.state.region(key) as owned:
             route = state.use_mem_pool(owned.pool) if owned else nullcontext()
-            with route:
+            with state.managed_pool_mode(owned), route:
                 yield
         state.native.check_health()
 
@@ -299,7 +351,7 @@ class NpuMemorySaver:
         key = PoolKey(tag, AllocationPolicy(policy), pool_scope)
         with state.state.region(key) as owned:
             selected = state.state.graph_pool(owned=owned, requested=pool)
-            with torch.npu.graph(
+            with state.managed_pool_mode(owned), torch.npu.graph(
                 graph,
                 pool=selected,
                 stream=stream,

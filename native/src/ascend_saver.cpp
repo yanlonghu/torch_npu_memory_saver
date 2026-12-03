@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iterator>
@@ -104,10 +105,40 @@ struct Block {
   // A new DISCARD allocation becomes usable with intentionally undefined bytes.
   bool contents_valid = false;
   void *shadow = nullptr;
+  bool shadow_pageable = false;
   bool shadow_valid = false;
   bool hccl_range = false;
   bool hccl_active = false;
 };
+
+void allocate_shadow(Block &b) {
+  void *pinned = nullptr;
+  const aclError rc = aclrtMallocHost(&pinned, b.size);
+  if (rc != ACL_ERROR_RT_MEMORY_ALLOCATION) {
+    checked(rc, "aclrtMallocHost");
+    b.shadow = pinned;
+    return;
+  }
+  // Synchronous aclrtMemcpy accepts pageable host memory in either direction.
+  // Keep the original mapping alive until the fallback copy and fence succeed.
+  b.shadow = std::malloc(b.size);
+  if (!b.shadow)
+    throw std::runtime_error("Host backup allocation failed for " + std::to_string(b.size) +
+                             " bytes: aclrtMallocHost and pageable allocation both failed");
+  b.shadow_pageable = true;
+  std::fprintf(stderr, "[torch_npu_memory_saver] WARNING: aclrtMallocHost failed (aclError=%d); "
+                       "using malloc-backed pageable host memory for backup (device=%d, tag=%s, bytes=%zu)\n",
+               static_cast<int>(rc), b.device, tag_name(b.tag), b.size);
+}
+
+void free_shadow(Block &b) {
+  if (!b.shadow) return;
+  if (b.shadow_pageable) std::free(b.shadow);
+  else checked(aclrtFreeHost(b.shadow), "aclrtFreeHost");
+  b.shadow = nullptr;
+  b.shadow_pageable = false;
+  b.shadow_valid = false;
+}
 
 class Backend {
 public:
@@ -261,11 +292,7 @@ public:
       b.handle = {};
       b.contents_valid = false;
     }
-    if (b.shadow) {
-      checked(aclrtFreeHost(b.shadow), "aclrtFreeHost");
-      b.shadow = nullptr;
-      b.shadow_valid = false;
-    }
+    free_shadow(b);
     // Keep reservation until every other resource is released, so a cleanup
     // failure cannot allow VA reuse while this record still owns that address.
     if (b.reserved) {
@@ -337,7 +364,7 @@ public:
     if (b.policy == Policy::Backup && !b.shadow_valid) {
       if (!b.mapped || !b.contents_valid)
         throw std::runtime_error("cannot back up block: no complete readable device contents");
-      if (!b.shadow) checked(aclrtMallocHost(&b.shadow, b.size), "aclrtMallocHost");
+      if (!b.shadow) allocate_shadow(b);
       copy_complete(b.shadow, b.va, b.size, ACL_MEMCPY_DEVICE_TO_HOST);
       b.shadow_valid = true;
     }
@@ -373,13 +400,8 @@ public:
       b.contents_valid = true; // Caller must rebuild discarded data before use.
     }
     if (!b.contents_valid) throw std::runtime_error("resume refused: contents not restored");
-    if (b.shadow) {
-      // A failed free leaves the snapshot retained and phase=resuming. Retrying
-      // resume may repeat H2D safely while the external launch gate stays shut.
-      checked(aclrtFreeHost(b.shadow), "aclrtFreeHost");
-      b.shadow = nullptr;
-      b.shadow_valid = false;
-    }
+    // A failed pinned free keeps the snapshot valid for a fenced resume retry.
+    free_shadow(b);
     activate_communication(b);
     b.phase = Phase::Active;
   }
@@ -439,13 +461,14 @@ public:
 
   std::string stats() const {
     size_t requested = 0, reserved = 0, physical = 0, mapped = 0, host = 0, backup = 0;
-    size_t active = 0, paused = 0, transitional = 0, releasing = 0;
+    size_t active = 0, paused = 0, transitional = 0, releasing = 0, pageable = 0;
     for (const auto &b : blocks) {
       requested += b.requested;
       if (b.reserved) reserved += b.size;
       if (b.has_handle) physical += b.size;
       if (b.mapped) mapped += b.size;
       if (b.shadow) host += b.size;
+      if (b.shadow_pageable) pageable += b.size;
       if (b.shadow_valid) backup += b.size;
       if (b.phase == Phase::Active) ++active;
       else if (b.phase == Phase::Paused) ++paused;
@@ -458,7 +481,8 @@ public:
         << ",\"bound_device\":" << bound_device << ",\"bound_context\":\"" << bound_context << '"'
         << ",\"requested_bytes\":" << requested << ",\"reserved_bytes\":" << reserved
         << ",\"physical_bytes\":" << physical << ",\"mapped_bytes\":" << mapped
-        << ",\"host_bytes\":" << host << ",\"valid_backup_bytes\":" << backup
+        << ",\"host_bytes\":" << host << ",\"pageable_host_bytes\":" << pageable
+        << ",\"valid_backup_bytes\":" << backup
         << ",\"active_segments\":" << active << ",\"paused_segments\":" << paused
         << ",\"transitional_segments\":" << transitional
         << ",\"releasing_segments\":" << releasing
